@@ -541,7 +541,8 @@ def compute_desired_state(
         for username in group.members:
             desired_associations.setdefault(username, set()).add(group.name)
 
-    # DefaultAccount = earliest-created group (falls back to alphabetical if no timestamps)
+    # Preferred DefaultAccount = earliest-created group (ties broken alphabetically).
+    # compute_sync_plan applies it only when a user has no usable default.
     desired_defaults: dict[str, str] = {}
     for username, accounts in desired_associations.items():
         desired_defaults[username] = sorted(
@@ -576,12 +577,18 @@ def compute_sync_plan(
         plan.accounts_to_remove.append(name)
 
     # --- ASSOCIATIONS ---
-    # Build current state maps (only for managed accounts)
+    # Build current state maps. Associations are diffed only for managed
+    # accounts, but defaults and unmanaged accounts are tracked across all of
+    # them so a default set outside this tool is recognized and preserved.
     current_assoc_map: dict[str, set[str]] = {}
+    unmanaged_assoc_map: dict[str, set[str]] = {}
     current_default_map: dict[str, str] = {}
     for assoc in current_associations:
         if assoc.account in managed_account_names:
             current_assoc_map.setdefault(assoc.user, set()).add(assoc.account)
+        else:
+            unmanaged_assoc_map.setdefault(assoc.user, set()).add(assoc.account)
+        if assoc.default_account:
             current_default_map[assoc.user] = assoc.default_account
 
     all_users = set(desired_associations.keys()) | set(current_assoc_map.keys())
@@ -589,25 +596,38 @@ def compute_sync_plan(
     for username in sorted(all_users):
         desired_accts = desired_associations.get(username, set())
         current_accts = current_assoc_map.get(username, set())
+        current_default = current_default_map.get(username)
+        desired_default = desired_defaults.get(username)
 
         # Associations to add
-        to_add = sorted(desired_accts - current_accts)
+        # The default's association goes first: sacctmgr makes a new user's
+        # first account their default, and only on creation
+        to_add = sorted(
+            desired_accts - current_accts,
+            key=lambda a: (current_default is not None or a != desired_default, a),
+        )
         if to_add and not current_accts:
             plan.new_users.append(username)
         for acct in to_add:
-            # Set DefaultAccount when adding a brand-new user (no existing associations)
-            default = desired_defaults.get(username) if not current_accts and acct == to_add[0] else None
+            # Set DefaultAccount on the matching association only for users who
+            # have no default yet; an existing default is never overridden
+            default = acct if current_default is None and acct == desired_default else None
             plan.associations_to_add.append((username, acct, default))
 
         # Associations to remove
         for acct in sorted(current_accts - desired_accts):
             plan.associations_to_remove.append((username, acct))
 
-    # --- DEFAULT ACCOUNT UPDATES ---
-    for username in sorted(desired_associations.keys()):
-        desired_default = desired_defaults[username]
-        current_default = current_default_map.get(username)
-        if current_default is not None and current_default != desired_default:
+        # --- DEFAULT ACCOUNT UPDATES ---
+        # Only reassign when the user has no default and it wasn't set above,
+        # or when their current default is about to lose its association
+        if desired_default is None:
+            continue
+        remaining_accts = desired_accts | unmanaged_assoc_map.get(username, set())
+        if current_default is None:
+            if desired_default not in to_add:
+                plan.defaults_to_update.append((username, desired_default))
+        elif current_default not in remaining_accts:
             plan.defaults_to_update.append((username, desired_default))
 
     # --- ALLOCATIONS ---

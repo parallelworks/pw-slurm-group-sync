@@ -9,7 +9,7 @@ Syncs groups and their members from the ACTIVATE computing control plane to Slur
 3. Computes the diff (accounts/associations to add, remove, or update)
 4. Applies changes in the correct dependency order
 
-Each ACTIVATE group becomes a Slurm account. Group members become user associations under that account. Users in multiple groups get associations in all of them, with their `DefaultAccount` set to the earliest-created group.
+Each ACTIVATE group becomes a Slurm account. Group members become user associations under that account. Users in multiple groups get associations in all of them. A user's `DefaultAccount` is set to their earliest-created group only when they don't have one yet. An existing default, including one set by hand or outside this tool, is left alone. The sync replaces it only when the user is being removed from that account.
 
 ## Group sources
 
@@ -201,7 +201,7 @@ The script only manages Slurm accounts whose `Organization` field matches `SLURM
 **Execution order** (respects Slurm dependency constraints):
 1. Create new accounts (must exist before users can be added)
 2. Add user associations (must exist before setting as DefaultAccount)
-3. Update DefaultAccount where needed
+3. Set DefaultAccount for users who have none, or whose current default is about to be removed
 4. Remove stale user associations
 5. Remove empty managed accounts
 
