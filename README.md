@@ -9,7 +9,9 @@ Syncs groups and their members from the ACTIVATE computing control plane to Slur
 3. Computes the diff (accounts/associations to add, remove, or update)
 4. Applies changes in the correct dependency order
 
-Each ACTIVATE group becomes a Slurm account. Group members become user associations under that account. Users in multiple groups get associations in all of them. A user's `DefaultAccount` is set to their earliest-created group only when they don't have one yet. An existing default, including one set by hand or outside this tool, is left alone. The sync replaces it only when the user is being removed from that account.
+Each ACTIVATE group becomes a Slurm account. Group members become user associations under that account. Users in multiple groups get associations in all of them. A user's `DefaultAccount` is set to their earliest-created group only when they don't have one yet. An existing default, including one set by hand or outside this tool, is left alone. The sync replaces it only when the user is being removed from that account and is still in at least one other synced group. In that case, it switches to the earliest-created of those groups.
+
+Because an existing default is never revisited, the first synced group a user lands in becomes their default whenever they had none before. When rolling out with `SYNC_GROUPS`, include each user's intended primary group in the first stage, or set their `DefaultAccount` by hand afterwards.
 
 ## Group sources
 

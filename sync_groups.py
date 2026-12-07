@@ -32,7 +32,7 @@ from parallelworks_client import Client, CredentialError, SyncClient, extract_pl
 # Load .env from the script's directory
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 logger = logging.getLogger("sync_groups")
 
@@ -698,14 +698,29 @@ def execute_sync_plan(plan: SyncPlan, config: Config) -> int:
             errors += 1
 
     # Phase 2: Add new user associations
+    # If the add that sets a user's DefaultAccount fails, skip their other adds
+    # this run: any of them would create the user with that account as their
+    # default, and an existing default is never revisited. The next run still
+    # sees them with no default and retries.
+    deferred_users: set[str] = set()
     for username, account, default in plan.associations_to_add:
+        if username in deferred_users:
+            continue
         try:
             slurm_add_user(config, username, account, default)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             errors += 1
+            if default:
+                deferred_users.add(username)
+                logger.warning(
+                    "Deferring remaining associations for %s until DefaultAccount=%s can be added",
+                    username, default,
+                )
 
     # Phase 2b: Set QoS for brand-new users
     for username in plan.new_users:
+        if username in deferred_users:
+            continue
         try:
             slurm_set_user_qos(config, username)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
