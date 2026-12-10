@@ -32,7 +32,7 @@ from parallelworks_client import Client, CredentialError, SyncClient, extract_pl
 # Load .env from the script's directory
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 logger = logging.getLogger("sync_groups")
 
@@ -541,7 +541,8 @@ def compute_desired_state(
         for username in group.members:
             desired_associations.setdefault(username, set()).add(group.name)
 
-    # DefaultAccount = earliest-created group (falls back to alphabetical if no timestamps)
+    # Preferred DefaultAccount = earliest-created group (ties broken alphabetically).
+    # compute_sync_plan applies it only when a user has no usable default.
     desired_defaults: dict[str, str] = {}
     for username, accounts in desired_associations.items():
         desired_defaults[username] = sorted(
@@ -576,12 +577,18 @@ def compute_sync_plan(
         plan.accounts_to_remove.append(name)
 
     # --- ASSOCIATIONS ---
-    # Build current state maps (only for managed accounts)
+    # Build current state maps. Associations are diffed only for managed
+    # accounts, but defaults and unmanaged accounts are tracked across all of
+    # them so a default set outside this tool is recognized and preserved.
     current_assoc_map: dict[str, set[str]] = {}
+    unmanaged_assoc_map: dict[str, set[str]] = {}
     current_default_map: dict[str, str] = {}
     for assoc in current_associations:
         if assoc.account in managed_account_names:
             current_assoc_map.setdefault(assoc.user, set()).add(assoc.account)
+        else:
+            unmanaged_assoc_map.setdefault(assoc.user, set()).add(assoc.account)
+        if assoc.default_account:
             current_default_map[assoc.user] = assoc.default_account
 
     all_users = set(desired_associations.keys()) | set(current_assoc_map.keys())
@@ -589,25 +596,38 @@ def compute_sync_plan(
     for username in sorted(all_users):
         desired_accts = desired_associations.get(username, set())
         current_accts = current_assoc_map.get(username, set())
+        current_default = current_default_map.get(username)
+        desired_default = desired_defaults.get(username)
 
         # Associations to add
-        to_add = sorted(desired_accts - current_accts)
+        # The default's association goes first: sacctmgr makes a new user's
+        # first account their default, and only on creation
+        to_add = sorted(
+            desired_accts - current_accts,
+            key=lambda a: (current_default is not None or a != desired_default, a),
+        )
         if to_add and not current_accts:
             plan.new_users.append(username)
         for acct in to_add:
-            # Set DefaultAccount when adding a brand-new user (no existing associations)
-            default = desired_defaults.get(username) if not current_accts and acct == to_add[0] else None
+            # Set DefaultAccount on the matching association only for users who
+            # have no default yet; an existing default is never overridden
+            default = acct if current_default is None and acct == desired_default else None
             plan.associations_to_add.append((username, acct, default))
 
         # Associations to remove
         for acct in sorted(current_accts - desired_accts):
             plan.associations_to_remove.append((username, acct))
 
-    # --- DEFAULT ACCOUNT UPDATES ---
-    for username in sorted(desired_associations.keys()):
-        desired_default = desired_defaults[username]
-        current_default = current_default_map.get(username)
-        if current_default is not None and current_default != desired_default:
+        # --- DEFAULT ACCOUNT UPDATES ---
+        # Only reassign when the user has no default and it wasn't set above,
+        # or when their current default is about to lose its association
+        if desired_default is None:
+            continue
+        remaining_accts = desired_accts | unmanaged_assoc_map.get(username, set())
+        if current_default is None:
+            if desired_default not in to_add:
+                plan.defaults_to_update.append((username, desired_default))
+        elif current_default not in remaining_accts:
             plan.defaults_to_update.append((username, desired_default))
 
     # --- ALLOCATIONS ---
@@ -678,14 +698,29 @@ def execute_sync_plan(plan: SyncPlan, config: Config) -> int:
             errors += 1
 
     # Phase 2: Add new user associations
+    # If the add that sets a user's DefaultAccount fails, skip their other adds
+    # this run: any of them would create the user with that account as their
+    # default, and an existing default is never revisited. The next run still
+    # sees them with no default and retries.
+    deferred_users: set[str] = set()
     for username, account, default in plan.associations_to_add:
+        if username in deferred_users:
+            continue
         try:
             slurm_add_user(config, username, account, default)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             errors += 1
+            if default:
+                deferred_users.add(username)
+                logger.warning(
+                    "Deferring remaining associations for %s until DefaultAccount=%s can be added",
+                    username, default,
+                )
 
     # Phase 2b: Set QoS for brand-new users
     for username in plan.new_users:
+        if username in deferred_users:
+            continue
         try:
             slurm_set_user_qos(config, username)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
